@@ -1073,6 +1073,7 @@ table td strong { color: #f0ebe6; font-weight: 500; }
                 <button class="btn-success" onclick="window.shareTimeWhatsApp()" style="padding:6px 20px;">📱 WhatsApp</button>
                 <button class="btn-primary" onclick="window.shareTimeEmail()" style="padding:6px 20px;">✉️ Email</button>
                 <button class="btn-primary" onclick="window.copyTimeReport()" style="padding:6px 20px;">📋 Copy</button>
+                <button class="btn-primary" onclick="openPerformanceReport()" style="padding:6px 20px;">📄 Report</button>
             </div>
 
             <div id="tpStatsGrid" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:10px;margin-bottom:16px;"></div>
@@ -3766,6 +3767,7 @@ async function loadTimePerformanceTab() {
                     <div style="font-size:11px;margin-top:4px;">Period: ${period} days</div>
                 </div>
             `;
+             window.tpReport = null;
             return;
         }
 
@@ -3786,7 +3788,7 @@ async function loadTimePerformanceTab() {
         renderSummaryAnswers(processedData, branchStats, workerImpact, teamStats);
         renderWorkerSummaryTable(processedData);
         populateTimeBranchFilter(rawData);
-
+refreshReportMetrics(); 
     } catch (err) {
         console.error('Error loading time performance:', err);
         document.getElementById('tpStatsGrid').innerHTML = `<div style="grid-column:1/-1;color:#e94560;padding:40px;">Error: ${err.message}</div>`;
@@ -3803,7 +3805,489 @@ function populateTimeBranchFilter(data) {
     for (const [id, name] of Object.entries(map)) filter.innerHTML += `<option value="${id}">${name}</option>`;
     if (cur && map[cur]) filter.value = cur;
 }
+// ============================================================
+// 📄 PERFORMANCE REPORT — PASTE THIS WHOLE BLOCK (see instructions)
+// ============================================================
+const REPORT_TARGET_SECS = 7 * 3600; // 7:00:00 AM sharp = on time
+const REPORT_DAYS_FULL = { Mon: 'Monday', Tue: 'Tuesday', Wed: 'Wednesday', Thu: 'Thursday', Fri: 'Friday', Sat: 'Saturday', Sun: 'Sunday' };
 
+function addDaysStr(dateStr, n) {
+    const d = new Date(dateStr + 'T00:00:00Z');
+    d.setUTCDate(d.getUTCDate() + n);
+    return d.toISOString().slice(0, 10);
+}
+function reportSecsOfDay(iso) {
+    const p = getUgandaTimeParts(new Date(iso));
+    return p.hour * 3600 + p.minute * 60 + p.second;
+}
+function reportClock(secs) {
+    if (secs == null || isNaN(secs)) return '—';
+    const m = Math.floor(secs / 60);
+    let h = Math.floor(m / 60) % 24;
+    const mm = m % 60;
+    const ap = h >= 12 ? 'PM' : 'AM';
+    h = h % 12 || 12;
+    return h + ':' + String(mm).padStart(2, '0') + ' ' + ap;
+}
+function reportEsc(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+function reportPill(p) { return p >= 70 ? 'hi' : p >= 40 ? 'mid' : 'lo'; }
+function reportDateLabel(dateStr) {
+    return new Date(dateStr + 'T00:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric', timeZone: 'UTC' });
+}
+
+// ---------- DATA FETCH (paged, so more than 1000 rows is fine) ----------
+async function fetchReportRows(branchId, startStr, endStr) {
+    const out = [];
+    const PAGE = 1000;
+    for (let from = 0; ; from += PAGE) {
+        let q = _supabase
+            .from('daily_logs')
+            .select('worker_id, log_date, check_in_time, auto_closed, workers:worker_id (full_name, jc_id), branches:branch_id (id, name)')
+            .eq('is_closed', true)
+            .not('worker_id', 'is', null)
+            .gte('log_date', startStr)
+            .lte('log_date', endStr)
+            .order('log_date', { ascending: true })
+            .order('id', { ascending: true })
+            .range(from, from + PAGE - 1);
+        if (branchId) q = q.eq('branch_id', branchId);
+        const { data, error } = await q;
+        if (error) { console.error('Report fetch error:', error); break; }
+        out.push(...(data || []));
+        if (!data || data.length < PAGE) break;
+    }
+    return out;
+}
+
+// ---------- METRICS ----------
+function reportRecords(rows) {
+    return (rows || []).filter(r => r.worker_id && r.check_in_time).map(r => {
+        const secs = reportSecsOfDay(r.check_in_time);
+        return {
+            wid: r.worker_id,
+            name: r.workers?.full_name || 'Unknown',
+            jc: r.workers?.jc_id || '',
+            branch: r.branches?.name || 'Unknown',
+            date: r.log_date,
+            secs,
+            onTime: secs <= REPORT_TARGET_SECS,
+            lateMins: Math.max(0, (secs - REPORT_TARGET_SECS) / 60),
+            auto: !!r.auto_closed
+        };
+    });
+}
+
+function computeReportMetrics(rows, prevRows, days, startStr, endStr, branchLabel) {
+    const cur = reportRecords(rows);
+    const prev = reportRecords(prevRows);
+    const pct = (a, b) => (b > 0 ? (a / b) * 100 : 0);
+
+    const total = cur.length;
+    const onTime = cur.filter(r => r.onTime).length;
+    const onPct = pct(onTime, total);
+    const prevPct = prev.length >= 5 ? pct(prev.filter(r => r.onTime).length, prev.length) : null;
+    const delta = prevPct == null ? null : Math.round(onPct - prevPct);
+    const avgSecs = total ? cur.reduce((s, r) => s + r.secs, 0) / total : null;
+    const forgot = cur.filter(r => r.auto).length;
+    const openDays = new Set(cur.map(r => r.date)).size;
+
+    // How late is late?
+    const late = { u15: 0, m60: 0, o60: 0 };
+    cur.forEach(r => {
+        if (r.onTime) return;
+        if (r.lateMins < 15) late.u15++;
+        else if (r.lateMins <= 60) late.m60++;
+        else late.o60++;
+    });
+
+    // Weekdays
+    const labels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+    const wd = [1, 2, 3, 4, 5, 6, 0].map(d => ({ d, label: labels[d], n: 0, on: 0, pct: null }));
+    cur.forEach(r => {
+        const d = new Date(r.date + 'T00:00:00Z').getUTCDay();
+        const x = wd.find(w => w.d === d);
+        x.n++;
+        if (r.onTime) x.on++;
+    });
+    wd.forEach(x => { x.pct = x.n ? Math.round((x.on / x.n) * 100) : null; });
+    const cands = wd.filter(x => x.n >= 3 && x.pct != null);
+    let weakDay = null;
+    if (cands.length) {
+        const worst = cands.reduce((a, b) => (b.pct < a.pct ? b : a));
+        if (worst.pct <= Math.round(onPct) - 10) weakDay = { ...worst, gap: Math.round(onPct) - worst.pct };
+    }
+
+    // Workers
+    const byW = {};
+    cur.forEach(r => { (byW[r.wid] = byW[r.wid] || { wid: r.wid, name: r.name, jc: r.jc, recs: [] }).recs.push(r); });
+    const prevByW = {};
+    prev.forEach(r => { (prevByW[r.wid] = prevByW[r.wid] || []).push(r); });
+    const weekStart = addDaysStr(getUgandaDateStr(), -6);
+
+    const workers = Object.values(byW).map(w => {
+        const recs = w.recs.sort((a, b) => a.date.localeCompare(b.date));
+        const n = recs.length;
+        const on = recs.filter(r => r.onTime).length;
+        const avg = recs.reduce((s, r) => s + r.secs, 0) / n;
+        const sd = Math.sqrt(recs.reduce((s, r) => s + Math.pow(r.secs - avg, 2), 0) / n) / 60;
+        let streak = 0;
+        for (let i = n - 1; i >= 0 && recs[i].onTime; i--) streak++;
+        const dayCount = new Set(recs.map(r => r.date)).size;
+        const p = prevByW[w.wid];
+        const pp = p && p.length >= 3 ? pct(p.filter(r => r.onTime).length, p.length) : null;
+        const weekLate = recs.filter(r => r.date >= weekStart && !r.onTime);
+        return {
+            name: w.name, jc: w.jc, n,
+            onPct: pct(on, n), avg, sd, streak,
+            days: dayCount,
+            attendance: openDays ? Math.min(100, (dayCount / openDays) * 100) : 0,
+            forgot: recs.filter(r => r.auto).length,
+            trend: pp == null ? null : Math.round(pct(on, n) - pp),
+            weekLate: weekLate.length,
+            weekLateAvg: weekLate.length ? weekLate.reduce((s, r) => s + r.secs, 0) / weekLate.length : null
+        };
+    }).filter(w => w.n >= 3);
+
+    const attendance = workers.length ? workers.reduce((s, w) => s + w.attendance, 0) / workers.length : 0;
+
+    const stars = workers.filter(w => w.streak >= 3).sort((a, b) => b.streak - a.streak).slice(0, 3);
+
+    const attention = [];
+    workers.forEach(w => {
+        const reasons = [];
+        if (w.weekLate >= 3) reasons.push({ sev: w.weekLate * 10, text: `Late ${w.weekLate} days this week, avg ${reportClock(w.weekLateAvg)}` });
+        if (w.trend != null && w.trend <= -15) reasons.push({ sev: Math.abs(w.trend), text: `On-time rate down ${Math.abs(w.trend)} pts` });
+        if (w.forgot >= 3) reasons.push({ sev: w.forgot * 5, text: `Forgot to close ${w.forgot} times` });
+        if (reasons.length) {
+            reasons.sort((a, b) => b.sev - a.sev);
+            attention.push({ name: w.name, text: reasons[0].text, sev: reasons[0].sev });
+        }
+    });
+    attention.sort((a, b) => b.sev - a.sev);
+    const needs = attention.slice(0, 3);
+
+    // Branches
+    const byB = {};
+    cur.forEach(r => {
+        const b = (byB[r.branch] = byB[r.branch] || { name: r.branch, n: 0, on: 0, secs: 0 });
+        b.n++; b.secs += r.secs; if (r.onTime) b.on++;
+    });
+    const branches = Object.values(byB)
+        .map(b => ({ name: b.name, n: b.n, pct: Math.round(pct(b.on, b.n)), avg: b.secs / b.n }))
+        .sort((a, b) => b.pct - a.pct);
+
+    // Plain-language summary
+    const parts = [];
+    if (delta != null) parts.push(delta > 0 ? `Team is ${delta} pts better than the previous period.` : delta < 0 ? `Team is ${-delta} pts worse than the previous period.` : 'Team on-time rate is unchanged from the previous period.');
+    if (weakDay) parts.push(`${REPORT_DAYS_FULL[weakDay.label]} is the weakest day (${weakDay.pct}% on time).`);
+    if (branches.length > 1 && branches[0].pct - branches[branches.length - 1].pct >= 10) parts.push(`${branches[branches.length - 1].name} trails the other branches.`);
+    if (needs.length) parts.push(`Have a conversation with ${needs.slice(0, 2).map(x => x.name).join(' and ')}.`);
+    if (!parts.length) parts.push('No major issues this period. Keep it up.');
+
+    return {
+        days, startStr, endStr, branchLabel,
+        total, onTime, onPct, prevPct, delta, avgSecs, attendance, forgot, openDays,
+        late, wd, weakDay, stars, needs, branches,
+        workers: workers.sort((a, b) => b.onPct - a.onPct),
+        summary: parts.join(' ')
+    };
+}
+
+// ---------- LOAD (called after the Time & Performance tab loads) ----------
+async function refreshReportMetrics() {
+    try {
+        if (!currentUser || currentUser.role !== 'manager') return;
+        window.tpReport = null;
+        const days = parseInt(document.getElementById('tpPeriodFilter')?.value || 30);
+        const sel = document.getElementById('tpBranchFilter');
+        let branchId = sel?.value || 'all';
+        let label = 'All branches';
+        if (sel && sel.selectedIndex >= 0 && branchId !== 'all') label = sel.options[sel.selectedIndex].text;
+
+        if (branchId !== 'all') {
+            const isUUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(branchId);
+            if (!isUUID) {
+                const { data: bd } = await _supabase.from('branches').select('id').eq('name', branchId).maybeSingle();
+                branchId = bd ? bd.id : 'all';
+            }
+        }
+        const bid = branchId === 'all' ? null : branchId;
+
+        const today = getUgandaDateStr();
+        const curStart = addDaysStr(today, -(days - 1));
+        const prevEnd = addDaysStr(today, -days);
+        const prevStart = addDaysStr(today, -(2 * days - 1));
+
+        const [rows, prevRows] = await Promise.all([
+            fetchReportRows(bid, curStart, today),
+            fetchReportRows(bid, prevStart, prevEnd)
+        ]);
+        window.tpReport = computeReportMetrics(rows, prevRows, days, curStart, today, label);
+    } catch (e) {
+        console.error('refreshReportMetrics error:', e);
+    }
+}
+
+// ---------- THE DOCUMENT ----------
+const REPORT_CSS = `
+:root{--denim:#1b3a63;--thread:#e08a2e;--paper:#fffdf7;--ink:#14243b;--soft:#6b7a90;--good:#12926a;--bad:#d6384f;--amber:#d49a1f;--line:#d9d3c3}
+*,*::before,*::after{box-sizing:border-box}
+body{margin:0;background:#1b3a63;font-family:'Libre Franklin',system-ui,sans-serif;color:var(--ink)}
+#capture{background:#1b3a63;padding:26px 12px 30px}
+.sheet{position:relative;max-width:460px;margin:0 auto;background:var(--paper)}
+.sheet::before,.sheet::after{content:"";position:absolute;left:0;right:0;height:12px;background:linear-gradient(-45deg,transparent 8px,var(--paper) 0) 0 0/16px 12px,linear-gradient(45deg,transparent 8px,var(--paper) 0) 0 0/16px 12px}
+.sheet::before{top:-11px;transform:scaleY(-1)}.sheet::after{bottom:-11px;transform:scaleY(-1)}
+.head{background:var(--denim);color:#fff;text-align:center;padding:26px 22px 24px;position:relative}
+.head::after{content:"";position:absolute;left:10px;right:10px;bottom:7px;border-bottom:2px dashed var(--thread)}
+.brand{font:400 30px 'Alfa Slab One',serif;letter-spacing:.04em;line-height:1}.brand i{color:var(--thread);font-style:normal}
+.tag{font-size:12px;opacity:.75;margin-top:6px}
+.title{margin:14px 0 0;font:800 15px 'Libre Franklin';letter-spacing:.14em;text-transform:uppercase;color:#ffd9a3}
+.body{padding:20px 20px 0;font-family:'Courier Prime',monospace;font-size:13.5px}
+.meta{display:grid;grid-template-columns:auto 1fr;gap:3px 12px}
+.meta span:nth-child(odd){color:var(--soft)}.meta span:nth-child(even){text-align:right;font-weight:700}
+hr{border:0;border-top:2px dashed var(--line);margin:18px 0}
+h3{margin:0 0 4px;font:800 13px 'Libre Franklin';letter-spacing:.1em;text-transform:uppercase;color:var(--denim)}
+.sub{font:400 12px/1.4 'Libre Franklin';color:var(--soft);margin:0 0 10px}
+.hero{display:flex;align-items:center;gap:16px;font-family:'Libre Franklin',sans-serif}
+.hero svg{flex:none}.hero h2{margin:0;font:800 32px/1 'Libre Franklin'}
+.hero p{margin:5px 0 0;font-size:13px;color:var(--soft);line-height:1.4}
+.up{color:var(--good);font-weight:800}.dn{color:var(--bad);font-weight:800}
+.grid{display:grid;grid-template-columns:repeat(3,1fr);gap:8px;margin-top:14px;font-family:'Libre Franklin',sans-serif}
+.grid div{border:2px solid var(--denim);border-radius:10px;padding:10px 4px;text-align:center}
+.grid b{display:block;font-size:19px;color:var(--denim)}.grid small{font-size:11px;color:var(--soft)}
+.stack{display:flex;height:22px;border-radius:11px;overflow:hidden;margin:6px 0 10px}.stack i{display:block;height:100%}
+.leg{font:400 12px 'Libre Franklin';display:grid;grid-template-columns:14px 1fr auto;gap:5px 8px;align-items:center}
+.leg em{width:12px;height:12px;border-radius:3px;display:block}.leg b{text-align:right}
+.days{display:flex;align-items:flex-end;justify-content:space-between;gap:6px;height:112px;margin:8px 0 0;font-family:'Libre Franklin'}
+.days div{flex:1;display:flex;flex-direction:column;justify-content:flex-end;align-items:center;height:100%;font-size:11px}
+.days i{display:block;width:100%;border-radius:6px 6px 0 0;background:var(--denim)}
+.days b{font-size:10.5px;margin-bottom:3px}
+.days .low i{background:var(--bad)}.days .low b{color:var(--bad)}
+.callout{margin-top:12px;padding:10px 12px;border-radius:8px;background:#fdeaed;color:#8c1f32;font:600 12.5px/1.4 'Libre Franklin'}
+.callout.ok{background:#e5f6ef;color:#0b5c43}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:12px;font-family:'Libre Franklin'}
+.card{border-radius:12px;padding:12px;font-size:12px}.card.s{background:#e5f6ef}.card.a{background:#fdeaed}
+.card h4{margin:0 0 8px;font:800 12px 'Libre Franklin';letter-spacing:.06em;text-transform:uppercase}
+.card.s h4{color:#0b5c43}.card.a h4{color:#8c1f32}
+.card p{margin:0 0 9px;line-height:1.35}.card p:last-child{margin:0}
+.card strong{display:block;font-size:13px}.card span{color:var(--soft)}
+.br{font-family:'Libre Franklin';font-size:12.5px}
+.br .row{display:grid;grid-template-columns:22px 1fr 44px;gap:8px;align-items:center;margin:9px 0}
+.br .n{font-weight:700}.br small{display:block;color:var(--soft);font-size:11px;font-weight:400}
+.medal{width:22px;height:22px;border-radius:50%;text-align:center;line-height:22px;font:800 11px 'Libre Franklin';color:#fff;background:var(--denim)}
+.m1{background:var(--amber)}.m2{background:#8d98a8}.m3{background:#b4693a}
+.br .t{height:8px;border-radius:4px;background:#ece7d8;margin-top:4px;overflow:hidden}.br .t i{display:block;height:100%;border-radius:4px}
+.br b.p{text-align:right}
+table{width:100%;border-collapse:collapse;font-size:12px;font-family:'Libre Franklin'}
+th{text-align:left;font:800 10px 'Libre Franklin';letter-spacing:.08em;text-transform:uppercase;color:var(--soft);padding:4px 0;border-bottom:2px solid var(--denim)}
+td{padding:8px 0 3px;vertical-align:top}
+tr.d td{padding:0 0 8px;border-bottom:1px dashed var(--line);font-size:10.5px;color:var(--soft)}
+td:not(:first-child),th:not(:first-child){text-align:right}
+td .w{font-weight:700;display:block}
+.pill{display:inline-block;padding:1px 8px;border-radius:99px;font:700 11px 'Courier Prime';color:#fff}
+.hi{background:var(--good)}.mid{background:var(--amber)}.lo{background:var(--bad)}
+.flag{color:var(--bad);font-weight:700}
+.total{margin:18px -20px 0;padding:14px 20px;background:var(--denim);color:#fff;font-family:'Libre Franklin'}
+.total span{display:block;font-size:11px;letter-spacing:.1em;text-transform:uppercase;color:#ffd9a3;font-weight:800;margin-bottom:5px}
+.total p{margin:0;font-size:13.5px;line-height:1.45}
+.foot{text-align:center;padding:18px 20px 30px;font-family:'Courier Prime',monospace;font-size:12px;color:var(--soft);position:relative}
+.stamp{position:absolute;right:18px;top:-50px;transform:rotate(-12deg);border:3px solid var(--good);color:var(--good);border-radius:10px;padding:4px 10px;font:800 12px/1.15 'Libre Franklin';letter-spacing:.08em;text-align:center;background:rgba(255,253,247,.92)}
+.bc{display:flex;justify-content:center;align-items:flex-end;height:44px;gap:2px;margin:6px 0 8px}.bc i{display:block;background:var(--ink);height:100%}
+.foot strong{display:block;color:var(--denim);font:400 15px 'Alfa Slab One';margin-top:6px}
+@media print{body,#capture{background:#fff;padding:0}.sheet::before,.sheet::after{display:none}}
+`;
+
+function buildPerformanceReportHTML(m) {
+    const todayStr = getUgandaDateStr();
+    const reportNo = 'JC-' + todayStr.replace(/-/g, '');
+    const issued = new Date().toLocaleString('en-GB', { timeZone: UGANDA_TIMEZONE, day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: false });
+
+    // barcode (decorative, seeded by date)
+    let seed = parseInt(todayStr.replace(/-/g, '')) % 233280, bars = '';
+    for (let i = 0; i < 54; i++) {
+        seed = (seed * 9301 + 49297) % 233280;
+        bars += `<i style="width:${1 + Math.floor(seed / 233280 * 4)}px"></i><i style="width:${1 + (i % 2)}px;background:transparent"></i>`;
+    }
+
+    const ringColor = m.onPct >= 70 ? '#12926a' : m.onPct >= 40 ? '#d49a1f' : '#d6384f';
+    const dash = (m.onPct / 100 * 263.9).toFixed(1);
+    const deltaHtml = m.delta == null
+        ? 'No earlier period to compare.'
+        : m.delta > 0 ? `<span class="up">▲ ${m.delta} pts</span> vs previous ${m.days} days.`
+        : m.delta < 0 ? `<span class="dn">▼ ${-m.delta} pts</span> vs previous ${m.days} days.`
+        : 'Same as previous period.';
+
+    const t = m.total || 1;
+    const w = n => (n / t * 100).toFixed(1);
+    const L = m.late;
+    const lp = n => Math.round(n / t * 100);
+
+    const wdHtml = m.wd.map(x => {
+        const low = m.weakDay && m.weakDay.label === x.label;
+        const h = x.pct == null ? 2 : Math.max(2, x.pct);
+        return `<div class="${low ? 'low' : ''}"><b>${x.pct == null ? '–' : x.pct + '%'}</b><i style="height:${h}%"></i>${x.label}</div>`;
+    }).join('');
+
+    const calloutHtml = m.weakDay
+        ? `<div class="callout">${REPORT_DAYS_FULL[m.weakDay.label]} is ${m.weakDay.gap} points below the team average. Worth a reminder the evening before.</div>`
+        : `<div class="callout ok">No weak weekday this period.</div>`;
+
+    const starsHtml = m.stars.length
+        ? m.stars.map(s => `<p><strong>${reportEsc(s.name)}</strong><span>${s.streak}-day on-time streak</span></p>`).join('')
+        : '<p><span>No active streaks yet.</span></p>';
+    const needsHtml = m.needs.length
+        ? m.needs.map(s => `<p><strong>${reportEsc(s.name)}</strong><span>${reportEsc(s.text)}</span></p>`).join('')
+        : '<p><span>Nobody flagged. Nice work.</span></p>';
+
+    const branchHtml = m.branches.map((b, i) => {
+        const col = b.pct >= 70 ? 'var(--good)' : b.pct >= 55 ? 'var(--amber)' : 'var(--bad)';
+        return `<div class="row"><div class="medal ${i < 3 ? 'm' + (i + 1) : ''}">${i + 1}</div><div><span class="n">${reportEsc(b.name)}</span><small>Avg arrival ${reportClock(b.avg)}</small><div class="t"><i style="width:${b.pct}%;background:${col}"></i></div></div><b class="p">${b.pct}%</b></div>`;
+    }).join('');
+
+    const workerRows = m.workers.slice(0, 30).map(x => {
+        const trend = x.trend == null ? '—' : x.trend > 0 ? `<span class="up">▲ ${x.trend}</span>` : x.trend < 0 ? `<span class="dn">▼ ${-x.trend}</span>` : '–';
+        const p = Math.round(x.onPct);
+        return `<tr><td><span class="w">${reportEsc(x.name)}</span></td><td><span class="pill ${reportPill(p)}">${p}%</span></td><td>${reportClock(x.avg).replace(/ (AM|PM)/, '')}</td><td>${x.streak}</td><td>${trend}</td></tr>
+<tr class="d"><td colspan="5">±${Math.round(x.sd)} min · ${x.days}/${m.openDays} days · ${x.forgot >= 3 ? `<span class="flag">${x.forgot} forgot</span>` : `${x.forgot} forgot`}</td></tr>`;
+    }).join('');
+
+    return `<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>JEANS CLUB – Team Performance Report</title>
+<link href="https://fonts.googleapis.com/css2?family=Alfa+Slab+One&family=Courier+Prime:wght@400;700&family=Libre+Franklin:wght@400;600;800&display=swap" rel="stylesheet">
+<style>${REPORT_CSS}</style></head><body><div id="capture"><main class="sheet">
+<header class="head"><div class="brand">JEANS <i>CLUB</i></div><div class="tag">Raised on Denim</div><div class="title">Team Performance Report</div></header>
+<section class="body">
+<div class="meta"><span>Report no.</span><span>${reportNo}</span><span>Period</span><span>${reportDateLabel(m.startStr)} – ${reportDateLabel(m.endStr)}</span><span>Branches</span><span>${reportEsc(m.branchLabel)}</span><span>Issued</span><span>${issued} EAT</span><span>On time means</span><span>7:00:00 AM or earlier</span></div>
+<hr>
+<div class="hero"><svg width="104" height="104" viewBox="0 0 104 104"><circle cx="52" cy="52" r="42" fill="none" stroke="#ece7d8" stroke-width="13"/><circle cx="52" cy="52" r="42" fill="none" stroke="${ringColor}" stroke-width="13" stroke-linecap="round" stroke-dasharray="${dash} 264" transform="rotate(-90 52 52)"/><text x="52" y="58" text-anchor="middle" font-family="Libre Franklin" font-weight="800" font-size="22" fill="#14243b">${Math.round(m.onPct)}%</text></svg>
+<div><h2 style="color:${ringColor}">${Math.round(m.onPct)}% on time</h2><p>${m.onTime} of ${m.total} check-ins. ${deltaHtml}</p></div></div>
+<div class="grid"><div><b>${reportClock(m.avgSecs)}</b><small>Avg arrival</small></div><div><b>${Math.round(m.attendance)}%</b><small>Attendance</small></div><div><b>${m.forgot}</b><small>Forgot to close</small></div></div>
+<hr>
+<section><h3>How late is late?</h3><p class="sub">A 5-minute slip and a 90-minute no-show are not the same problem.</p>
+<div class="stack"><i style="width:${w(m.onTime)}%;background:var(--good)"></i><i style="width:${w(L.u15)}%;background:#e8c14a"></i><i style="width:${w(L.m60)}%;background:#e98a3c"></i><i style="width:${w(L.o60)}%;background:var(--bad)"></i></div>
+<div class="leg"><em style="background:var(--good)"></em><span>On time</span><b>${lp(m.onTime)}% · ${m.onTime}</b><em style="background:#e8c14a"></em><span>Under 15 min late</span><b>${lp(L.u15)}% · ${L.u15}</b><em style="background:#e98a3c"></em><span>15 – 60 min late</span><b>${lp(L.m60)}% · ${L.m60}</b><em style="background:var(--bad)"></em><span>Over 1 hour late</span><b>${lp(L.o60)}% · ${L.o60}</b></div></section>
+<hr>
+<section><h3>On-time rate by weekday</h3><p class="sub">Which days slip?</p><div class="days">${wdHtml}</div>${calloutHtml}</section>
+<hr>
+<section><div class="two"><div class="card s"><h4>Stars</h4>${starsHtml}</div><div class="card a"><h4>Needs attention</h4>${needsHtml}</div></div></section>
+<hr>
+<section class="br"><h3>Branch ranking</h3><p class="sub">By on-time rate.</p>${branchHtml}</section>
+<hr>
+<section><h3>Everyone at a glance</h3><p class="sub">Second line: consistency · attendance · forgot to close.</p>
+<table><thead><tr><th>Worker</th><th>On time</th><th>Avg in</th><th>Streak</th><th>Trend</th></tr></thead><tbody>${workerRows}</tbody></table></section>
+<div class="total"><span>Summary</span><p>${reportEsc(m.summary)}</p></div>
+</section>
+<footer class="foot"><div class="stamp">7AM<br>TARGET<br>REVIEWED</div><div class="bc">${bars}</div>${reportNo} · Times in Uganda (EAT)<strong>Thank you for showing up.</strong></footer>
+</main></div></body></html>`;
+}
+
+// ---------- VIEWER (popup on your page) ----------
+function closePerformanceReport() {
+    document.getElementById('perfReportOverlay')?.remove();
+}
+
+function openPerformanceReport() {
+    const m = window.tpReport;
+    if (!m) { alert('⏳ The report is still preparing. Wait a few seconds and tap again.'); return; }
+    if (!m.total) { alert('📭 No closed check-ins in this period, so there is nothing to report yet.'); return; }
+
+    closePerformanceReport();
+    const ov = document.createElement('div');
+    ov.id = 'perfReportOverlay';
+    ov.style.cssText = 'position:fixed;top:0;left:0;right:0;bottom:0;z-index:30000;background:#0f2340;display:flex;flex-direction:column;';
+    ov.innerHTML = `
+        <div style="display:flex;gap:8px;justify-content:center;flex-wrap:wrap;padding:10px;background:#0f2340;border-bottom:1px solid rgba(255,255,255,0.1);">
+            <button class="btn-primary" id="prShare" style="padding:8px 16px;">📤 Share as image</button>
+            <button class="btn-primary" id="prPrint" style="padding:8px 16px;">🖨️ Print / PDF</button>
+            <button class="btn-danger" id="prClose" style="padding:8px 16px;">✕ Close</button>
+        </div>
+        <iframe id="prFrame" style="flex:1;width:100%;border:0;background:#1b3a63;"></iframe>`;
+    document.body.appendChild(ov);
+    document.getElementById('prFrame').srcdoc = buildPerformanceReportHTML(m);
+    document.getElementById('prClose').onclick = closePerformanceReport;
+    document.getElementById('prPrint').onclick = () => {
+        const f = document.getElementById('prFrame');
+        f.contentWindow.focus();
+        f.contentWindow.print();
+    };
+    document.getElementById('prShare').onclick = sharePerformanceReportImage;
+}
+
+async function sharePerformanceReportImage() {
+    const btn = document.getElementById('prShare');
+    const doc = document.getElementById('prFrame')?.contentDocument;
+    const el = doc?.getElementById('capture');
+    if (!el) { alert('Report not ready yet.'); return; }
+    try {
+        if (btn) { btn.disabled = true; btn.textContent = '⏳ Preparing...'; }
+        if (!window.html2canvas) {
+            await new Promise((res, rej) => {
+                const s = document.createElement('script');
+                s.src = 'https://cdn.jsdelivr.net/npm/html2canvas@1.4.1/dist/html2canvas.min.js';
+                s.onload = res;
+                s.onerror = () => rej(new Error('Could not load the image tool. Check your internet.'));
+                document.head.appendChild(s);
+            });
+        }
+        if (doc.fonts && doc.fonts.ready) await doc.fonts.ready;
+        const canvas = await window.html2canvas(el, { scale: 2, backgroundColor: '#1b3a63', useCORS: true });
+        const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+        const file = new File([blob], `JEANS-CLUB-report-${getUgandaDateStr()}.png`, { type: 'image/png' });
+        if (navigator.canShare && navigator.canShare({ files: [file] })) {
+            await navigator.share({ files: [file], title: 'JEANS CLUB Team Performance Report' });
+        } else {
+            const a = document.createElement('a');
+            a.href = URL.createObjectURL(blob);
+            a.download = file.name;
+            document.body.appendChild(a);
+            a.click();
+            a.remove();
+            setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+        }
+    } catch (e) {
+        if (!(e && e.name === 'AbortError')) alert('❌ ' + (e.message || e));
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '📤 Share as image'; }
+    }
+}
+
+// ---------- TEXT VERSION (used by Copy / WhatsApp / Email buttons) ----------
+function generateTimeShareText() {
+    const m = window.tpReport;
+    if (!m) return '👖 JEANS CLUB: the report is still preparing. Please tap again in a few seconds.';
+    const L = m.late;
+    let t = `👖 *JEANS CLUB — TEAM PERFORMANCE*\n`;
+    t += `📅 ${reportDateLabel(m.startStr)} – ${reportDateLabel(m.endStr)}\n`;
+    t += `🏢 ${m.branchLabel}\n`;
+    t += `🎯 On time = 7:00 AM or earlier (Uganda time)\n`;
+    t += `━━━━━━━━━━━━━━━━━━\n\n`;
+    t += `✅ *${Math.round(m.onPct)}% on time* (${m.onTime} of ${m.total} check-ins)`;
+    if (m.delta != null) t += m.delta > 0 ? ` ▲ ${m.delta} pts` : m.delta < 0 ? ` ▼ ${-m.delta} pts` : ' (no change)';
+    t += `\n⏰ Avg arrival: ${reportClock(m.avgSecs)}\n`;
+    t += `📋 Attendance: ${Math.round(m.attendance)}%\n`;
+    t += `🔒 Forgot to close: ${m.forgot}\n\n`;
+    t += `🕒 *How late?*\n   Under 15 min: ${L.u15}\n   15–60 min: ${L.m60}\n   Over 1 hour: ${L.o60}\n\n`;
+    if (m.weakDay) t += `📉 Weakest day: ${REPORT_DAYS_FULL[m.weakDay.label]} (${m.weakDay.pct}% on time)\n\n`;
+    if (m.stars.length) {
+        t += `🌟 *Stars*\n`;
+        m.stars.forEach((s, i) => { t += `${i + 1}. ${s.name} — ${s.streak}-day streak\n`; });
+        t += `\n`;
+    }
+    if (m.needs.length) {
+        t += `⚠️ *Needs attention*\n`;
+        m.needs.forEach(s => { t += `• ${s.name} — ${s.text}\n`; });
+        t += `\n`;
+    }
+    if (m.branches.length > 1) {
+        t += `🏢 *Branches*\n`;
+        m.branches.forEach((b, i) => { t += `${i + 1}. ${b.name} — ${b.pct}%\n`; });
+        t += `\n`;
+    }
+    t += `📝 ${m.summary}\n`;
+    return t;
+}
 // ============================================================
 // EXPORT / SHARE FUNCTIONS
 // ============================================================
@@ -3826,9 +4310,7 @@ window.exportTimeReport = function() {
 };
 
 window.copyTimeReport = function() {
-    if (!window.tpData.workers || window.tpData.workers.length === 0) {
-        alert('⚠️ No data loaded.'); return;
-    }
+     if (!window.tpReport) { alert('⏳ Report is still preparing. Refresh the tab and try again.'); return; }
     const text = generateTimeShareText();
     navigator.clipboard.writeText(text).then(() => {
         alert('✅ Copied to clipboard!');
@@ -3844,51 +4326,19 @@ window.copyTimeReport = function() {
 };
 
 window.shareTimeWhatsApp = function() {
-    if (!window.tpData.workers || window.tpData.workers.length === 0) {
-        alert('⚠️ No data loaded.'); return;
-    }
+     if (!window.tpReport) { alert('⏳ Report is still preparing. Refresh the tab and try again.'); return; }
     const text = generateTimeShareText();
     window.open(`https://wa.me/?text=${encodeURIComponent(text)}`, '_blank');
 };
 
 window.shareTimeEmail = function() {
-    if (!window.tpData.workers || window.tpData.workers.length === 0) {
-        alert('⚠️ No data loaded.'); return;
-    }
+    if (!window.tpReport) { alert('⏳ Report is still preparing. Refresh the tab and try again.'); return; }
     const subject = encodeURIComponent('📊 JEANS CLUB — Time & Performance Report');
     const body = encodeURIComponent(generateTimeShareText());
     window.location.href = `mailto:?subject=${subject}&body=${body}`;
 };
 
-function generateTimeShareText() {
-    const workers = window.tpData.workers || [];
-    const timeData = window.tpData.timeData || [];
-    const now = getUgandaTime(new Date());
 
-    const totalHours = timeData.reduce((s, r) => s + r.hours_worked, 0);
-    const avgHours = timeData.length > 0 ? totalHours / timeData.length : 0;
-    const earlyRecords = timeData.filter(r => r.is_on_time);
-    const lateRecords = timeData.filter(r => !r.is_on_time);
-    const earlyAvgHours = earlyRecords.length > 0 ? earlyRecords.reduce((s, r) => s + r.hours_worked, 0) / earlyRecords.length : 0;
-    const lateAvgHours = lateRecords.length > 0 ? lateRecords.reduce((s, r) => s + r.hours_worked, 0) / lateRecords.length : 0;
-
-    let text = `📊 *TIME & PERFORMANCE - JEANS CLUB*\n`;
-    text += `📅 ${formatUgandaDateTime(now)}\n`;
-    text += `⏰ *Uganda Time (EAT)*\n`;
-    text += `🎯 *On-Time Target: 7:00 AM*\n`;
-    text += `━━━━━━━━━━━━━━━━━━━━━\n\n`;
-    text += `👥 Workers: ${workers.length}\n`;
-    text += `📊 Records: ${timeData.length}\n`;
-    text += `⏰ Avg Hours: ${avgHours.toFixed(1)}h\n\n`;
-    text += `🎯 EARLY IMPACT:\n`;
-    text += `   Early (≤7AM): ${earlyAvgHours.toFixed(1)}h\n`;
-    text += `   Late (>7AM): ${lateAvgHours.toFixed(1)}h\n\n`;
-    text += `🏆 TOP PERFORMERS:\n`;
-    workers.slice(0, 5).forEach((w, i) => {
-        text += `   ${i+1}. ${w.name} - ${w.earlyAvgHours.toFixed(1)}h (${w.earlyPct.toFixed(0)}% early)\n`;
-    });
-    return text;
-}
 
 // ============================================================
 // DOM READY — FINAL WIRING
