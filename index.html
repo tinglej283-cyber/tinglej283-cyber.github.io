@@ -2561,41 +2561,30 @@ async function handleLogin() {
         loginBtn.disabled = true;
         loginBtn.textContent = '🔍 Checking...';
 
-        let location;
-        try { location = await getCurrentLocation(); }
-        catch (e) { errorEl.textContent = e.message; errorEl.style.display = 'block'; loginBtn.disabled = false; loginBtn.textContent = 'Sign In'; return; }
+        // Hardcoded manager: NO location check at all
+if (password === ADMIN_PASSWORD && emailOrName.toLowerCase() === 'manager') {
+    currentUser = {
+        id: '11111111-1111-1111-1111-111111111111',
+        role: 'manager', name: 'Manager', email: 'admin@jeansclub.com',
+        avatar_url: '', isAtBranch: true, accessLevel: 'full'
+    };
 
-        const branchCheck = await checkIfAtBranch(location);
+    window.sessionManager = new SessionManager(currentUser);
+    showDashboard();
+    window.sessionManager.startSession();
+    alert('✅ Welcome Manager!\n\n🔓 Full access\n⏰ 4 hours');
+    document.getElementById('loginPassword').value = '';
+    loginBtn.disabled = false;
+    loginBtn.textContent = 'Sign In';
+    return;
+}
 
-        // Hardcoded manager
-        if (password === ADMIN_PASSWORD && emailOrName.toLowerCase() === 'manager') {
-            if (branchCheck.atBranch) {
-                currentUser = {
-                    id: '11111111-1111-1111-1111-111111111111',
-                    role: 'manager', name: 'Manager', email: 'admin@jeansclub.com',
-                    avatar_url: '', isAtBranch: true, accessLevel: 'full',
-                    branch: branchCheck.branch, distance: branchCheck.distance
-                };
-            } else {
-                currentUser = {
-                    id: '11111111-1111-1111-1111-111111111111',
-                    role: 'manager', name: 'Manager', email: 'admin@jeansclub.com',
-                    avatar_url: '', isAtBranch: false, accessLevel: 'limited',
-                    nearestBranch: branchCheck.nearestBranch, nearestDistance: branchCheck.nearestDistance
-                };
-            }
+// Everyone else (workers): location is required
+let location;
+try { location = await getCurrentLocation(); }
+catch (e) { errorEl.textContent = e.message; errorEl.style.display = 'block'; loginBtn.disabled = false; loginBtn.textContent = 'Sign In'; return; }
 
-            window.sessionManager = new SessionManager(currentUser);
-            showDashboard();
-            window.sessionManager.startSession();
-            alert(currentUser.isAtBranch
-                ? `✅ Welcome Manager!\n\n📍 At ${branchCheck.branch.name}\n🔓 Full access\n⏰ 4 hours`
-                : `✅ Welcome Manager!\n\n📍 Remote access\n🔓 Limited access\n⏰ 2 hours`);
-            document.getElementById('loginPassword').value = '';
-            loginBtn.disabled = false;
-            loginBtn.textContent = 'Sign In';
-            return;
-        }
+const branchCheck = await checkIfAtBranch(location);
 
         // Regular login
         loginBtn.textContent = '🔍 Authenticating...';
