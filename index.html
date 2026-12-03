@@ -884,6 +884,24 @@ table td strong { color: #f0ebe6; font-weight: 500; }
         max-height: 220px !important;
     }
 }
+/* ─── WORKER GREETING CARD ─── */
+.wg-card { margin-bottom: 14px; padding: 16px; border-radius: 14px; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.08); }
+.wg-hello { font-family: 'Playfair Display', serif; font-size: 22px; color: #f0ebe6; line-height: 1.2; }
+.wg-date { font-size: 10px; color: rgba(255,255,255,0.4); margin-top: 3px; letter-spacing: 0.5px; }
+.wg-msg { margin-top: 12px; padding: 11px 13px; border-radius: 10px; font-size: 13px; line-height: 1.5; border-left: 4px solid #d4a574; background: rgba(212,165,116,0.10); color: #f0ebe6; }
+.wg-msg.good { border-left-color: #7bcfa6; background: rgba(123,207,166,0.10); }
+.wg-msg.bad { border-left-color: #e94560; background: rgba(233,69,96,0.10); }
+.wg-msg.warn { border-left-color: #d4a574; background: rgba(212,165,116,0.12); }
+.wg-note { margin-top: 8px; padding: 9px 12px; border-radius: 10px; font-size: 12px; line-height: 1.5; background: rgba(233,69,96,0.10); color: #ffb3bf; border: 1px solid rgba(233,69,96,0.2); }
+.wg-tip { margin-top: 8px; font-size: 11px; color: rgba(255,255,255,0.5); font-style: italic; line-height: 1.5; }
+.wg-stats { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; margin-top: 12px; }
+.wg-stat { padding: 10px 6px; border-radius: 10px; text-align: center; background: rgba(255,255,255,0.05); border: 1px solid rgba(255,255,255,0.06); }
+.wg-stat b { display: block; font-family: 'Playfair Display', serif; font-size: 20px; color: #f0ebe6; }
+.wg-stat small { display: block; margin-top: 3px; font-size: 8px; letter-spacing: 1px; text-transform: uppercase; color: rgba(212,165,116,0.9); }
+.wg-stat.g b { color: #7bcfa6; } .wg-stat.r b { color: #e94560; } .wg-stat.o b { color: #d4a574; }
+.wg-dots { display: flex; align-items: center; gap: 5px; margin-top: 12px; font-size: 10px; color: rgba(255,255,255,0.4); flex-wrap: wrap; }
+.wg-dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
+.wg-dot.on { background: #7bcfa6; } .wg-dot.late { background: #e94560; }
 </style>
 </head>
 <body>
@@ -1014,7 +1032,9 @@ table td strong { color: #f0ebe6; font-weight: 500; }
              TAB: CHECK IN
              ============================================================ -->
         <div id="tabCheckin" class="tab-content active">
-            <h3>📍 Check In <small>— select your branch for today</small></h3>
+                        <h3>📍 Check In <small>— select your branch for today</small></h3>
+
+            <div id="workerGreeting"></div>
 
         
 
@@ -2075,9 +2095,10 @@ async function loadCheckinBranches() {
         }
     }
 
-    // ── Surface A: render worker arrival card ──
+       // ── Surface A: render worker arrival card + greeting ──
     if (currentUser.role === 'worker') {
         renderWorkerArrivalCard(myLog, '', '');
+        renderWorkerGreeting();
     }
 
     grid.innerHTML = branches.map(branch => {
@@ -2332,6 +2353,30 @@ async function loadTodayActivity() {
 // ============================================================
 // CLOSE DAY — WORKER VERSION (no sales input)
 // ============================================================
+// Finds which branch the worker is physically standing at (nearest one inside its buffer)
+async function findPhysicalBranch(location) {
+    const { data: locs } = await _supabase
+        .from('branch_locations')
+        .select('branch_id, latitude, longitude, buffer_radius');
+    const { data: branches } = await _supabase
+        .from('branches')
+        .select('id, name')
+        .eq('is_active', true);
+    if (!locs || !branches) return null;
+
+    let best = null;
+    for (const loc of locs) {
+        const b = branches.find(x => x.id === loc.branch_id);
+        if (!b || !loc.latitude || !loc.longitude) continue;
+        const dist = calculateDistance(location.lat, location.lng, loc.latitude, loc.longitude);
+        const buffer = loc.buffer_radius || LOCATION_BUFFER;
+        if (dist <= buffer && (!best || dist < best.distance)) {
+            best = { id: b.id, name: b.name, distance: dist };
+        }
+    }
+    return best;
+}
+
 async function closeDayByWorker(branchId, branchName) {
     if (!currentUser || currentUser.role !== 'worker') { alert('Only workers can close their own day.'); return; }
 
@@ -2347,32 +2392,28 @@ async function closeDayByWorker(branchId, branchName) {
 
     if (checkError || !existingLog) { alert('❌ You are not checked in today.'); return; }
 
-    const { data: branchLoc } = await _supabase
-        .from('branch_locations')
-        .select('latitude, longitude, buffer_radius')
-        .eq('branch_id', branchId)
-        .single();
-    if (!branchLoc) { alert('❌ Branch location not set.'); return; }
-
     let location;
     try { location = await getCurrentLocation(); }
     catch (e) { alert('❌ Could not get location: ' + e.message); return; }
 
-    const distance = calculateDistance(location.lat, location.lng, branchLoc.latitude, branchLoc.longitude);
-    const buffer = branchLoc.buffer_radius || LOCATION_BUFFER;
-
-    if (distance > buffer) {
-        alert(`❌ You are ${distance.toFixed(0)}m from the branch. Move closer and try again.`);
+    // Where is the worker PHYSICALLY right now?
+    const physical = await findPhysicalBranch(location);
+    if (!physical) {
+        alert('❌ You are not at any JEANS CLUB branch.\n\nGo to a branch and try again.');
         return;
     }
 
-    if (!confirm(`📥 Close your day at ${branchName}?\n\n⚠️ You will NOT be able to check in again today.`)) {
-        alert('❌ Cancelled.'); return;
-    }
+    const switched = physical.id !== existingLog.branch_id;
+    const confirmMsg = switched
+        ? `📥 Close your day?\n\nYou checked in at ${branchName}, but you are now at ${physical.name}.\n\n✅ You will be checked out at ${physical.name}.\n⚠️ You will NOT be able to check in again today.`
+        : `📥 Close your day at ${physical.name}?\n\n⚠️ You will NOT be able to check in again today.`;
+
+    if (!confirm(confirmMsg)) { alert('❌ Cancelled.'); return; }
 
     const { error: updateError } = await _supabase
         .from('daily_logs')
         .update({
+            branch_id: physical.id,          // checked out where the worker really is
             is_closed: true,
             check_out_time: new Date().toISOString(),
             check_out_lat: location.lat,
@@ -2388,7 +2429,9 @@ async function closeDayByWorker(branchId, branchName) {
         return;
     }
 
-    alert(`✅ Your day at ${branchName} is closed!`);
+    alert(switched
+        ? `✅ Day closed! You were checked out at ${physical.name} (where you are now).`
+        : `✅ Your day at ${physical.name} is closed!`);
 
     if (locationTracker) { locationTracker.stopTracking(); locationTracker = null; }
     stopShiftTimer();
@@ -4339,7 +4382,128 @@ window.shareTimeEmail = function() {
 };
 
 
+// ============================================================
+// 👋 WORKER GREETING + PERSONAL STATS
+// ============================================================
+function wgGreeting() {
+    const h = getUgandaTimeParts().hour;
+    if (h < 5)  return { word: 'Good night',     emoji: '🌙' };
+    if (h < 12) return { word: 'Good morning',   emoji: '🌅' };
+    if (h < 17) return { word: 'Good afternoon', emoji: '☀️' };
+    if (h < 21) return { word: 'Good evening',   emoji: '🌆' };
+    return { word: 'Good night', emoji: '🌙' };
+}
 
+async function renderWorkerGreeting() {
+    const box = document.getElementById('workerGreeting');
+    if (!box) return;
+    if (!currentUser || currentUser.role !== 'worker') { box.innerHTML = ''; return; }
+
+    const first = (currentUser.name || 'there').trim().split(' ')[0];
+    const today = getUgandaDateStr();
+    const start = addDaysStr(today, -29);
+
+    // ── load my last 30 days ──
+    let logs = [];
+    try {
+        const { data, error } = await _supabase
+            .from('daily_logs')
+            .select('log_date, check_in_time, check_out_time, is_closed, auto_closed')
+            .eq('worker_id', currentUser.id)
+            .gte('log_date', start)
+            .lte('log_date', today)
+            .order('log_date', { ascending: false });
+        if (error) throw error;
+        logs = data || [];
+    } catch (e) { console.error('Greeting load error:', e); }
+
+    const todayLog = logs.find(l => l.log_date === today) || null;
+    const withIn = logs.filter(l => l.check_in_time);
+    const flags = withIn.map(l => reportSecsOfDay(l.check_in_time) <= REPORT_TARGET_SECS);
+
+    // ── my stats ──
+    const total = withIn.length;
+    const onCount = flags.filter(Boolean).length;
+    const rate = total ? Math.round((onCount / total) * 100) : null;
+    let streak = 0;
+    for (const f of flags) { if (f) streak++; else break; }
+    const avgSecs = total ? withIn.reduce((s, l) => s + reportSecsOfDay(l.check_in_time), 0) / total : null;
+    const forgotCount = logs.filter(l => l.auto_closed).length;
+
+    // ── main message (the system "speaking" to the worker) ──
+    const now = getUgandaTimeParts();
+    const nowSecs = now.hour * 3600 + now.minute * 60 + now.second;
+    let cls = 'warn', msg = '';
+
+    if (todayLog && todayLog.auto_closed) {
+        cls = 'bad';
+        msg = `${first}, you forgot to check out today. The system closed your day at 11:00 PM and counted only ${AUTO_CLOSED_HOURS_PENALTY} hours.`;
+    } else if (todayLog) {
+        const st = getArrivalStatus(todayLog.check_in_time);
+        if (st) {
+            if (st.state === 'early') { cls = 'good'; msg = `${first}, you were early today! You checked in at ${st.timeStr}, ${st.deltaText}. Keep it up! 🌟`; }
+            else if (st.state === 'ontime') { cls = 'good'; msg = `${first}, right on target today at ${st.timeStr}. Perfect timing! ⚡`; }
+            else { cls = 'bad'; msg = `${first}, you were late today. You checked in at ${st.timeStr}, ${st.deltaText}. Tomorrow is a fresh start. 💪`; }
+        }
+        if (todayLog.is_closed) {
+            msg += ` You closed your day at ${formatTimeForView(todayLog.check_out_time)} after ${getHoursWorked(todayLog).toFixed(1)}h. Well done!`;
+        } else if (now.hour >= 17) {
+            const ms = getMsUntilAutoCloseUganda();
+            msg += ` ⏰ Remember to tap "Close My Day" before 11 PM (${Math.floor(ms / 3600000)}h ${Math.floor((ms % 3600000) / 60000)}m left), or you will only get ${AUTO_CLOSED_HOURS_PENALTY}h.`;
+        }
+    } else if (nowSecs < REPORT_TARGET_SECS) {
+        const minsLeft = Math.ceil((REPORT_TARGET_SECS - nowSecs) / 60);
+        cls = 'warn';
+        msg = `${first}, you have ${minsLeft} min left to check in before 7:00 AM and be early. Choose your branch below. 🏃`;
+    } else {
+        const lateMins = Math.floor((nowSecs - REPORT_TARGET_SECS) / 60);
+        cls = 'bad';
+        msg = `${first}, you haven't checked in yet and the 7:00 AM target passed ${lateMins} min ago. Choose your branch below to check in now.`;
+    }
+
+    // ── forgot-to-check-out warning (most recent in the last 7 days, not today) ──
+    const forgotLog = logs.find(l => l.auto_closed && l.log_date !== today && l.log_date >= addDaysStr(today, -6));
+    let forgotHtml = '';
+    if (forgotLog) {
+        const label = new Date(forgotLog.log_date + 'T00:00:00Z').toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'short', timeZone: 'UTC' });
+        forgotHtml = `<div class="wg-note">⚠️ ${reportEsc(first)}, you forgot to check out on ${label}. The system closed it at 11 PM and counted only ${AUTO_CLOSED_HOURS_PENALTY} hours. Tap "Close My Day" before leaving.</div>`;
+    }
+
+    // ── tip based on the month ──
+    let tipHtml = '';
+    if (total >= 5 && rate >= 80) tipHtml = `<div class="wg-tip">🏆 ${reportEsc(first)}, you were on time ${rate}% of days this month. Outstanding!</div>`;
+    else if (total >= 5 && rate < 50) tipHtml = `<div class="wg-tip">💡 Only ${rate}% on time this month, ${reportEsc(first)}. Try to be in before 7:00 AM.</div>`;
+    else if (streak >= 3) tipHtml = `<div class="wg-tip">🔥 ${streak} early days in a row. Don't break the streak!</div>`;
+
+    // ── dots: last 7 check-ins ──
+    const dots = flags.slice(0, 7).reverse()
+        .map(f => `<span class="wg-dot ${f ? 'on' : 'late'}" title="${f ? 'On time' : 'Late'}"></span>`).join('');
+
+    const g = wgGreeting();
+    const dateLabel = new Date().toLocaleDateString('en-GB', { weekday: 'long', day: 'numeric', month: 'long', timeZone: UGANDA_TIMEZONE });
+    const rateClass = rate == null ? '' : rate >= 70 ? 'g' : rate >= 40 ? 'o' : 'r';
+
+    box.innerHTML = `
+        <div class="wg-card">
+            <div class="wg-hello">${g.emoji} ${g.word}, ${reportEsc(first)}</div>
+            <div class="wg-date">${dateLabel} · Uganda time</div>
+            <div class="wg-msg ${cls}">${reportEsc(msg)}</div>
+            ${forgotHtml}
+            ${tipHtml}
+            <div class="wg-stats">
+                <div class="wg-stat ${rateClass}"><b>${rate == null ? '—' : rate + '%'}</b><small>On time (30 days)</small></div>
+                <div class="wg-stat ${streak >= 3 ? 'g' : ''}"><b>${streak}</b><small>Early streak</small></div>
+                <div class="wg-stat"><b>${avgSecs == null ? '—' : reportClock(avgSecs)}</b><small>Avg arrival</small></div>
+                <div class="wg-stat ${forgotCount > 0 ? 'r' : 'g'}"><b>${forgotCount}</b><small>Forgot to close</small></div>
+            </div>
+            ${dots ? `<div class="wg-dots">Last ${flags.slice(0, 7).length}: ${dots} <span>🟢 on time · 🔴 late</span></div>` : ''}
+        </div>`;
+}
+
+// keep the greeting fresh (time of day, countdowns) every 5 minutes
+setInterval(() => {
+    if (currentUser && currentUser.role === 'worker') renderWorkerGreeting();
+}, 5 * 60 * 1000);
 // ============================================================
 // DOM READY — FINAL WIRING
 // ============================================================
