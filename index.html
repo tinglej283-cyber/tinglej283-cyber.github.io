@@ -902,6 +902,21 @@ table td strong { color: #f0ebe6; font-weight: 500; }
 .wg-dots { display: flex; align-items: center; gap: 5px; margin-top: 12px; font-size: 10px; color: rgba(255,255,255,0.4); flex-wrap: wrap; }
 .wg-dot { width: 12px; height: 12px; border-radius: 50%; display: inline-block; }
 .wg-dot.on { background: #7bcfa6; } .wg-dot.late { background: #e94560; }
+/* ─── ONE-TAP CHECK IN / OUT ─── */
+.big-action { width:100%; padding:22px 16px; border:none; border-radius:16px; font-family:'Inter',sans-serif; font-size:20px; font-weight:700; letter-spacing:1px; cursor:pointer; transition:transform .15s ease; margin:4px 0 6px; }
+.big-action:active { transform:scale(.98); }
+.big-action:disabled { opacity:.6; cursor:wait; }
+.big-action.in { background:linear-gradient(135deg,#d4a574,#c4956a); color:#1a1a2e; box-shadow:0 8px 30px rgba(212,165,116,.3); }
+.big-action.out { background:rgba(233,69,96,.15); color:#e94560; border:2px solid rgba(233,69,96,.4); }
+.big-action.out.armed { background:#e94560; color:#fff; animation:pulse 1s infinite; }
+.big-hint { text-align:center; font-size:10px; color:rgba(255,255,255,.4); margin-bottom:6px; }
+.big-done { text-align:center; padding:18px 14px; border-radius:14px; background:rgba(123,207,166,.1); border:1px solid rgba(123,207,166,.25); color:#7bcfa6; font-size:14px; line-height:1.6; }
+.big-done small { color:rgba(255,255,255,.4); font-size:10px; }
+.manual-link { text-align:center; font-size:10px; color:rgba(255,255,255,.35); text-decoration:underline; cursor:pointer; margin:8px 0 4px; }
+.jc-toast { position:fixed; left:50%; top:16px; transform:translateX(-50%); max-width:92%; z-index:40000; padding:12px 18px; border-radius:12px; font-size:13px; font-weight:500; line-height:1.4; text-align:center; box-shadow:0 10px 40px rgba(0,0,0,.5); background:rgba(20,20,35,.97); border:1px solid rgba(255,255,255,.15); color:#f0ebe6; }
+.jc-toast.ok { border-color:rgba(123,207,166,.5); color:#7bcfa6; }
+.jc-toast.error { border-color:rgba(233,69,96,.5); color:#ff9aa5; }
+.jc-toast.warn { border-color:rgba(212,165,116,.5); color:#d4a574; }
 </style>
 </head>
 <body>
@@ -1041,7 +1056,7 @@ table td strong { color: #f0ebe6; font-weight: 500; }
             <div id="locationStatus" style="margin-bottom:12px;padding:10px 16px;background:rgba(255,255,255,0.03);border-radius:10px;border:1px solid rgba(255,255,255,0.06);">
                 <div id="locationInfo" style="font-size:12px;color:rgba(255,255,255,0.5);">🔍 Detecting your location...</div>
             </div>
-
+<div id="mainAction"></div>
             <div id="branchCheckinGrid" class="branch-grid">
                 <div class="loading">Loading branches...</div>
             </div>
@@ -1645,7 +1660,7 @@ function renderWorkerArrivalCard(myLog, distanceText, withinText) {
         // Not checked in — neutral state
         stopShiftTimer();
         el.className = '';
-        el.innerHTML = `<div id="locationInfo" style="font-size:12px;color:rgba(255,255,255,0.5);">🔍 Detecting your location...</div>`;
+              el.innerHTML = `<div id="locationInfo" style="font-size:12px;color:rgba(255,255,255,0.5);">📍 Tap CHECK IN when you are at your branch.</div>`;
         return;
     }
 
@@ -2059,7 +2074,133 @@ async function loadBranches() {
     if (error) { console.error('Error loading branches:', error); return []; }
     return data || [];
 }
+// ============================================================
+// ONE-TAP CHECK IN / CHECK OUT
+// ============================================================
+let quickBusy = false;
+let checkoutArmed = false;
+let checkoutTimer = null;
+const SESSION_KEY = 'jcWorkerSession';
 
+function jcToast(message, kind) {
+    const old = document.getElementById('jcToast');
+    if (old) old.remove();
+    const t = document.createElement('div');
+    t.id = 'jcToast';
+    t.className = 'jc-toast ' + (kind || 'ok');
+    t.textContent = message;
+    document.body.appendChild(t);
+    setTimeout(() => t.remove(), 4500);
+}
+
+// ---- keep the worker signed in until check-out (or 11 PM) ----
+function saveWorkerSession() {
+    if (!currentUser || currentUser.role !== 'worker') return;
+    try {
+        sessionStorage.setItem(SESSION_KEY, JSON.stringify({
+            user: { ...currentUser, avatar_url: '' },
+            expires: Date.now() + getMsUntilAutoCloseUganda()
+        }));
+    } catch (e) {}
+}
+function clearWorkerSession() {
+    try { sessionStorage.removeItem(SESSION_KEY); } catch (e) {}
+}
+function restoreWorkerSession() {
+    try {
+        const raw = sessionStorage.getItem(SESSION_KEY);
+        if (!raw) return false;
+        const s = JSON.parse(raw);
+        if (!s || !s.user || Date.now() > s.expires) { clearWorkerSession(); return false; }
+        currentUser = s.user;
+        showDashboard();
+        return true;
+    } catch (e) { return false; }
+}
+
+// ---- the big button ----
+function renderMainAction(myLog) {
+    const box = document.getElementById('mainAction');
+    const grid = document.getElementById('branchCheckinGrid');
+    if (!box) return;
+    if (!currentUser || currentUser.role !== 'worker') { box.innerHTML = ''; return; }
+
+    let html;
+    if (!myLog) {
+        html = `<button class="big-action in" id="bigActionBtn" onclick="quickCheckIn()">📍 CHECK IN</button>`;
+    } else if (!myLog.is_closed) {
+        html = `<button class="big-action out" id="bigActionBtn" onclick="quickCheckOut()">📥 CHECK OUT</button>
+                <div class="big-hint">Check out ends your day. You can't check in again today.</div>`;
+    } else {
+        html = `<div class="big-done">🔒 Your day is closed. See you tomorrow!</div>`;
+    }
+    html += `<div class="manual-link" onclick="toggleManualBranch()">Choose branch manually</div>`;
+    box.innerHTML = html;
+    if (grid) grid.style.display = 'none';
+}
+
+function toggleManualBranch() {
+    const g = document.getElementById('branchCheckinGrid');
+    if (g) g.style.display = (g.style.display === 'none') ? '' : 'none';
+}
+
+async function quickCheckIn() {
+    if (quickBusy) return;
+    quickBusy = true;
+    const btn = document.getElementById('bigActionBtn');
+    if (btn) { btn.disabled = true; btn.textContent = '📡 Finding your branch...'; }
+    try {
+        const location = await getCurrentLocation();
+        const physical = await findPhysicalBranch(location);
+        if (!physical) {
+            jcToast('You are not at a Jeans Club branch. Go to a branch, or choose one manually.', 'error');
+            const g = document.getElementById('branchCheckinGrid');
+            if (g) g.style.display = '';
+            return;
+        }
+        await checkInToBranch(physical.id, physical.name, location);
+    } catch (e) {
+        jcToast(e.message || 'Could not check in.', 'error');
+    } finally {
+        quickBusy = false;
+        if (btn) { btn.disabled = false; btn.textContent = '📍 CHECK IN'; }
+    }
+}
+
+// first tap arms it, second tap confirms (no popup)
+function quickCheckOut() {
+    const btn = document.getElementById('bigActionBtn');
+    if (!checkoutArmed) {
+        checkoutArmed = true;
+        if (btn) { btn.textContent = '⚠️ TAP AGAIN TO CONFIRM'; btn.classList.add('armed'); }
+        jcToast('Tap again to confirm check out', 'warn');
+        checkoutTimer = setTimeout(() => {
+            checkoutArmed = false;
+            const b = document.getElementById('bigActionBtn');
+            if (b && !b.disabled) { b.textContent = '📥 CHECK OUT'; b.classList.remove('armed'); }
+        }, 5000);
+        return;
+    }
+    clearTimeout(checkoutTimer);
+    checkoutArmed = false;
+    closeDayByWorker();
+}
+
+function finishWorkerShift(hours, outISO, branchName) {
+    const box = document.getElementById('mainAction');
+    if (box) box.innerHTML = `<div class="big-done">✅ Checked out at ${reportEsc(branchName)} · ${formatTimeForView(outISO)}<br><b>${hours.toFixed(1)}h worked today</b><br><small>Logging you out so nobody can use this phone as you…</small></div>`;
+    const who = currentUser && currentUser.id;
+    setTimeout(() => { if (currentUser && currentUser.id === who) handleLogout(); }, 6000);
+}
+
+// ---- check in automatically right after login (only if no record today) ----
+async function autoCheckInAfterLogin(location, branch) {
+    if (!branch || !currentUser) return;
+    const { data } = await _supabase.from('daily_logs').select('id')
+        .eq('worker_id', currentUser.id).eq('log_date', getUgandaDateStr());
+    if (data && data.length > 0) return;
+    await checkInToBranch(branch.id, branch.name, location);
+}
 // ============================================================
 // CHECK-IN
 // ============================================================
@@ -2095,10 +2236,18 @@ async function loadCheckinBranches() {
         }
     }
 
-       // ── Surface A: render worker arrival card + greeting ──
-    if (currentUser.role === 'worker') {
+           if (currentUser.role === 'worker') {
         renderWorkerArrivalCard(myLog, '', '');
         renderWorkerGreeting();
+        renderMainAction(myLog);
+        // after a refresh, start location tracking again if still checked in
+        if (myLog && !myLog.is_closed && !locationTracker) {
+            locationTracker = new LocationTracker(currentUser.id, myLog.branch_id);
+            locationTracker.startTracking();
+        }
+    } else {
+        const ma = document.getElementById('mainAction');
+        if (ma) ma.innerHTML = '';
     }
 
     grid.innerHTML = branches.map(branch => {
@@ -2120,20 +2269,16 @@ async function loadCheckinBranches() {
     }).join('');
 }
 
-async function checkInToBranch(branchId, branchName) {
-    if (currentUser.role !== 'worker') { alert('Only workers can check in.'); return; }
+async function checkInToBranch(branchId, branchName, knownLocation) {
+    if (currentUser.role !== 'worker') { jcToast('Only workers can check in.', 'error'); return; }
 
     const today = getUgandaDateStr();
 
     const { data: closedCheck } = await _supabase
-        .from('daily_logs')
-        .select('id')
-        .eq('branch_id', branchId)
-        .eq('log_date', today)
-        .eq('is_closed', true);
-
+        .from('daily_logs').select('id')
+        .eq('branch_id', branchId).eq('log_date', today).eq('is_closed', true);
     if (closedCheck && closedCheck.length > 0) {
-        alert('⚠️ This branch is already closed for today.');
+        jcToast('This branch is already closed for today.', 'error');
         return;
     }
 
@@ -2141,81 +2286,68 @@ async function checkInToBranch(branchId, branchName) {
         const { data: existing, error: checkError } = await _supabase
             .from('daily_logs')
             .select('id, branch_id, is_closed, check_in_time')
-            .eq('worker_id', currentUser.id)
-            .eq('log_date', today);
+            .eq('worker_id', currentUser.id).eq('log_date', today);
+        if (checkError) { jcToast('Could not check your record. Try again.', 'error'); return; }
 
-        if (checkError) { alert('Error checking existing record.'); return; }
-
-        document.getElementById('locationStatus').innerHTML = '📍 Getting location...';
-        const location = await getCurrentLocation();
+        const location = knownLocation || await getCurrentLocation();
 
         const { data: branchLoc } = await _supabase
             .from('branch_locations')
             .select('latitude, longitude, buffer_radius')
-            .eq('branch_id', branchId)
-            .single();
-
-        if (!branchLoc) { alert('❌ Branch location not set. Contact manager.'); return; }
+            .eq('branch_id', branchId).single();
+        if (!branchLoc) { jcToast('Branch location not set. Contact manager.', 'error'); return; }
 
         const distance = calculateDistance(location.lat, location.lng, branchLoc.latitude, branchLoc.longitude);
         const buffer = branchLoc.buffer_radius || LOCATION_BUFFER;
-
         if (distance > buffer) {
-            alert(`❌ You are ${distance.toFixed(0)}m from the branch (limit: ${buffer}m).\n\nMove closer and try again.`);
-            document.getElementById('locationStatus').innerHTML = `❌ You are ${distance.toFixed(0)}m from branch. Must be within ${buffer}m.`;
+            jcToast(`You are ${distance.toFixed(0)}m from the branch (limit ${buffer}m). Move closer.`, 'error');
             return;
         }
 
         if (existing && existing.length > 0) {
             const record = existing[0];
-            if (record.is_closed) { alert('⚠️ You already closed your day today.'); return; }
-            if (record.branch_id === branchId) {
-                alert(`✅ Already checked in at ${branchName}`);
-                return;
-            }
+            if (record.is_closed) { jcToast('You already closed your day today.', 'error'); return; }
+            if (record.branch_id === branchId) { jcToast(`Already checked in at ${branchName}.`, 'ok'); return; }
 
-            // ── BRANCH SWITCH: keep original check_in_time ──
+            // branch switch: keep original check_in_time
             const { error: updateError } = await _supabase
                 .from('daily_logs')
                 .update({
                     branch_id: branchId,
-                    // ← check_in_time INTENTIONALLY OMITTED so it stays unchanged
                     check_in_lat: location.lat,
                     check_in_lng: location.lng,
                     check_in_accuracy: location.accuracy,
                     is_closed: false
                 })
                 .eq('id', record.id);
-
-            if (updateError) { alert('Error updating check-in: ' + updateError.message); return; }
+            if (updateError) { jcToast('Error updating check-in: ' + updateError.message, 'error'); return; }
 
             currentBranchId = branchId;
-            alert(`✅ Switched to ${branchName}\n\n⏰ Original check-in time preserved.`);
-
             if (locationTracker) locationTracker.stopTracking();
             locationTracker = new LocationTracker(currentUser.id, branchId);
             locationTracker.startTracking();
 
+            jcToast(`Switched to ${branchName}. Original check-in time kept.`, 'ok');
             loadCheckinBranches();
             loadTodayActivity();
             return;
         }
 
-        // New check-in
+        // new check-in
+        const nowISO = new Date().toISOString();
         const { error: insertError } = await _supabase.from('daily_logs').insert([{
             worker_id: currentUser.id,
             branch_id: branchId,
             log_date: today,
-            check_in_time: new Date().toISOString(),
+            check_in_time: nowISO,
             check_in_lat: location.lat,
             check_in_lng: location.lng,
             check_in_accuracy: location.accuracy,
             is_closed: false
         }]);
-
         if (insertError) {
-            if (insertError.code === '23505') alert('⚠️ You already have a record for today.');
-            else alert('Error during check-in: ' + insertError.message);
+            if (insertError.code === '23505') jcToast('You already have a record for today.', 'error');
+            else jcToast('Error during check-in: ' + insertError.message, 'error');
             return;
         }
 
@@ -2224,15 +2356,14 @@ async function checkInToBranch(branchId, branchName) {
         locationTracker = new LocationTracker(currentUser.id, branchId);
         locationTracker.startTracking();
 
-        document.getElementById('locationStatus').innerHTML = `✅ Checked in to ${branchName}! (📍 Tracking active)`;
-        alert(`✅ Checked in to ${branchName}`);
-
+        const st = getArrivalStatus(nowISO);
+        jcToast(`${st.emoji} ${st.headline} Checked in at ${branchName}, ${st.timeStr}`, st.state === 'late' ? 'warn' : 'ok');
         loadCheckinBranches();
         loadTodayActivity();
 
     } catch (error) {
         console.error('Error during check-in:', error);
-        alert('Error during check-in: ' + error.message);
+        jcToast(error.message || 'Error during check-in.', 'error');
     }
 }
 
@@ -2333,7 +2464,7 @@ async function loadTodayActivity() {
                 html += `<td><button class="btn-warning" onclick="reopenBranch('${d.branch_id}', '${branchName.replace(/'/g, "\\'")}')" style="padding:3px 12px;font-size:10px;">🔓 Reopen</button></td>`;
             } else if (canClose) {
                 if (currentUser.role === 'worker') {
-                    html += `<td><button class="btn-success" onclick="closeDayByWorker('${d.branch_id}', '${branchName.replace(/'/g, "\\'")}')" style="padding:3px 12px;font-size:10px;">📥 Close My Day</button></td>`;
+                    html += `<td><button class="btn-success" onclick="quickCheckOut()" style="padding:3px 12px;font-size:10px;">📥 Close My Day</button></td>`;
                 } else {
                     html += `<td><button class="btn-success" onclick="closeDay('${d.branch_id}', '${branchName.replace(/'/g, "\\'")}')" style="padding:3px 12px;font-size:10px;">📥 Close Worker</button></td>`;
                 }
@@ -2377,67 +2508,51 @@ async function findPhysicalBranch(location) {
     return best;
 }
 
-async function closeDayByWorker(branchId, branchName) {
-    if (!currentUser || currentUser.role !== 'worker') { alert('Only workers can close their own day.'); return; }
+async function closeDayByWorker() {
+    if (!currentUser || currentUser.role !== 'worker') { jcToast('Only workers can check out.', 'error'); return; }
+    if (quickBusy) return;
+    quickBusy = true;
+    const btn = document.getElementById('bigActionBtn');
+    if (btn) { btn.disabled = true; btn.classList.remove('armed'); btn.textContent = '📡 Checking out...'; }
 
-    const today = getUgandaDateStr();
+    try {
+        const today = getUgandaDateStr();
+        const { data: existingLog, error: checkError } = await _supabase
+            .from('daily_logs').select('*')
+            .eq('worker_id', currentUser.id).eq('log_date', today).eq('is_closed', false)
+            .maybeSingle();
+        if (checkError || !existingLog) { jcToast('You are not checked in today.', 'error'); return; }
 
-    const { data: existingLog, error: checkError } = await _supabase
-        .from('daily_logs')
-        .select('*')
-        .eq('worker_id', currentUser.id)
-        .eq('log_date', today)
-        .eq('is_closed', false)
-        .maybeSingle();
+        const location = await getCurrentLocation();
+        const physical = await findPhysicalBranch(location);
+        if (!physical) { jcToast('You are not at a Jeans Club branch. Go to a branch and try again.', 'error'); return; }
 
-    if (checkError || !existingLog) { alert('❌ You are not checked in today.'); return; }
+        const outISO = new Date().toISOString();
+        const { error: updateError } = await _supabase
+            .from('daily_logs')
+            .update({
+                branch_id: physical.id,          // checked out where the worker really is
+                is_closed: true,
+                check_out_time: outISO,
+                check_out_lat: location.lat,
+                check_out_lng: location.lng,
+                check_out_accuracy: location.accuracy,
+                closed_by: currentUser.id
+            })
+            .eq('id', existingLog.id)
+            .eq('is_closed', false);
+        if (updateError) { jcToast('Error checking out: ' + updateError.message, 'error'); return; }
 
-    let location;
-    try { location = await getCurrentLocation(); }
-    catch (e) { alert('❌ Could not get location: ' + e.message); return; }
-
-    // Where is the worker PHYSICALLY right now?
-    const physical = await findPhysicalBranch(location);
-    if (!physical) {
-        alert('❌ You are not at any JEANS CLUB branch.\n\nGo to a branch and try again.');
-        return;
+        if (locationTracker) { locationTracker.stopTracking(); locationTracker = null; }
+        stopShiftTimer();
+        loadTodayActivity();
+        finishWorkerShift(getHoursWorked({ check_in_time: existingLog.check_in_time, check_out_time: outISO }), outISO, physical.name);
+    } catch (e) {
+        jcToast(e.message || 'Could not check out.', 'error');
+    } finally {
+        quickBusy = false;
+        if (btn && document.body.contains(btn)) { btn.disabled = false; btn.textContent = '📥 CHECK OUT'; }
     }
-
-    const switched = physical.id !== existingLog.branch_id;
-    const confirmMsg = switched
-        ? `📥 Close your day?\n\nYou checked in at ${branchName}, but you are now at ${physical.name}.\n\n✅ You will be checked out at ${physical.name}.\n⚠️ You will NOT be able to check in again today.`
-        : `📥 Close your day at ${physical.name}?\n\n⚠️ You will NOT be able to check in again today.`;
-
-    if (!confirm(confirmMsg)) { alert('❌ Cancelled.'); return; }
-
-    const { error: updateError } = await _supabase
-        .from('daily_logs')
-        .update({
-            branch_id: physical.id,          // checked out where the worker really is
-            is_closed: true,
-            check_out_time: new Date().toISOString(),
-            check_out_lat: location.lat,
-            check_out_lng: location.lng,
-            check_out_accuracy: location.accuracy,
-            closed_by: currentUser.id
-        })
-        .eq('id', existingLog.id)
-        .eq('is_closed', false);
-
-    if (updateError) {
-        alert('❌ Error closing day: ' + updateError.message);
-        return;
-    }
-
-    alert(switched
-        ? `✅ Day closed! You were checked out at ${physical.name} (where you are now).`
-        : `✅ Your day at ${physical.name} is closed!`);
-
-    if (locationTracker) { locationTracker.stopTracking(); locationTracker = null; }
-    stopShiftTimer();
-
-    loadTodayActivity();
-    loadCheckinBranches();
 }
 
 // ============================================================
@@ -2661,9 +2776,11 @@ const branchCheck = await checkIfAtBranch(location);
             });
         } catch (e) { console.error('Login log error:', e); }
 
-        showDashboard();
-        alert(`✅ Welcome ${currentUser.name}!`);
+                saveWorkerSession();
+        await showDashboard();
+        jcToast(`Welcome ${currentUser.name}!`, 'ok');
         document.getElementById('loginPassword').value = '';
+        if (currentUser && currentUser.role === 'worker') autoCheckInAfterLogin(location, result.branch);
 
     } catch (error) {
         errorEl.textContent = error.message;
@@ -2705,6 +2822,7 @@ async function handleSignup() {
 }
 
 function handleLogout() {
+        clearWorkerSession();
     if (realtimeSubscription) { realtimeSubscription.unsubscribe(); realtimeSubscription = null; }
     if (locationTracker) { locationTracker.stopTracking(); locationTracker = null; }
     stopShiftTimer();
@@ -4559,6 +4677,7 @@ document.addEventListener('DOMContentLoaded', function() {
     });
 
     startAutoCloseEngine();
+        restoreWorkerSession();
 
     console.log('👖 JEANS CLUB — System Loaded!');
     console.log('   🕚 Auto-close at 11:00 PM Uganda time (2h penalty applied)');
